@@ -6,11 +6,11 @@ import uuid
 from pathlib import Path
 from typing import Literal
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
-from . import llm
+from . import auth, llm
 
 PAGE = (Path(__file__).parent / "static" / "page.html").read_text("utf-8")
 HTML = ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
@@ -24,6 +24,7 @@ SCENES = {"cafe": "You are a waiter in a café in Skopje.", "market": "You are a
           "road": "You are a passer-by in Ohrid and the learner needs directions."}
 
 app = FastAPI(title="Зборче")
+app.include_router(auth.router)
 jobs: dict[str, dict] = {}
 tasks: set[asyncio.Task] = set()
 
@@ -76,7 +77,7 @@ class Mistake(BaseModel):
 
 
 @app.post("/api/explain")
-async def explain(m: Mistake):
+async def explain(m: Mistake, user=Depends(auth.current_user)):
     prompt = (f"Exercise: „{m.macedonian}“ = “{m.english}”.\nExpected: {m.expected}\nLearner answered: {m.given}\n"
               "In at most three short sentences, explain the mistake and how to remember the right form.")
     return start_job(lambda: llm.chat([{"role": "system", "content": TUTOR}, {"role": "user", "content": prompt}]))
@@ -93,7 +94,7 @@ class Chat(BaseModel):
 
 
 @app.post("/api/chat")
-async def chat(body: Chat):
+async def chat(body: Chat, user=Depends(auth.current_user)):
     system = (f"{TUTOR}\n\nRole play for a beginner. {SCENES[body.scenario]} Reply in this form: one or two short "
               "Macedonian sentences, then the Latin transliteration in brackets, then the English translation. "
               "If the learner made a mistake, add a last line starting with 'Tip:' that corrects it in English.")
@@ -113,7 +114,7 @@ def to_wav(data: bytes) -> bytes:
 
 
 @app.post("/api/speech")
-async def speech(file: UploadFile = File(...)):
+async def speech(file: UploadFile = File(...), user=Depends(auth.current_user)):
     data = await file.read(2_000_001)
     if len(data) > 2_000_000:
         raise HTTPException(413, "The recording is too long.")

@@ -19,6 +19,9 @@ In Chat you can press the microphone, speak Macedonian and the words appear in t
 
 Speaking exercises record up to 8 seconds, `whisper` transcribes them in Macedonian, and every word of the phrase is marked green or red. Small recognition slips are forgiven.
 
+## Accounts
+Learners can register and log in (Log in tab). Chat, speaking and "Explain my mistake" need a login; lessons, stories and games do not. Users and sessions are stored in SQLite (`data/zborche.db`, kept on the `./.stack-data` volume), passwords as scrypt hashes. The browser keeps only the login token in localStorage (`zborche-auth`).
+
 ## RepoRun
 Push to GitHub, add the stack's deploy key (read-only), set `LITELLM_API_KEY` and `QWEN_MODEL` under Environment, Validate, Deploy.
 

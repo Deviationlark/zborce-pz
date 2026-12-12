@@ -141,6 +141,12 @@ const fresh=()=>({xp:0,hearts:5,heartAt:0,streak:0,last:'',day:'',today:0,done:{
 let S=fresh();
 try{S={...S,...JSON.parse(localStorage.getItem(KEY)||'{}')}}catch(e){}
 const save=()=>{try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){}};
+// account: only the login token is kept in localStorage, never the password
+const AUTH_KEY='zborche-auth';
+let AUTH=null;
+try{AUTH=JSON.parse(localStorage.getItem(AUTH_KEY)||'null');if(!AUTH||!AUTH.token||!AUTH.username)AUTH=null}catch(e){AUTH=null}
+const saveAuth=a=>{AUTH=a;try{a?localStorage.setItem(AUTH_KEY,JSON.stringify(a)):localStorage.removeItem(AUTH_KEY)}catch(e){}};
+const authHeader=()=>AUTH?{Authorization:'Bearer '+AUTH.token}:{};
 const dayStr=(offset=0)=>{const d=new Date();d.setDate(d.getDate()+offset);return `${d.getFullYear()}-${d.getMonth()+1}-${d.getDate()}`};
 function tick(){
   while(S.hearts<5&&Date.now()-S.heartAt>=HEART_MS){S.hearts++;S.heartAt+=HEART_MS}
@@ -188,11 +194,17 @@ const say=text=>{const u=new SpeechSynthesisUtterance(text);u.voice=voice();u.la
 const speaker=text=>voice()?btn('▶ Listen',()=>say(text),{class:'small'}):null;
 
 // AI features exist only when the app runs on its own server
-let AI=false;
-fetch('api/health').then(r=>r.json()).then(j=>{AI=!!j.configured;if(AI&&view!=='lesson')render()}).catch(()=>{});
-async function job(path,options){
-  const read=async r=>{const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(typeof d.detail==='string'?d.detail:'The request failed.');return d};
-  const {job}=await read(await fetch('api/'+path,options));
+// SERVER: the backend answers. CONFIGURED: it has the AI key. AI: configured AND the learner is logged in.
+let AI=false,SERVER=false,CONFIGURED=false;
+const setAI=()=>{AI=CONFIGURED&&!!AUTH};
+function logout(note=''){saveAuth(null);setAI();authNote=note;convo=[];if(view!=='lesson')render()}
+fetch('api/health').then(r=>r.json()).then(j=>{SERVER=true;CONFIGURED=!!j.configured;setAI();if(view!=='lesson')render()}).catch(()=>{});
+if(AUTH)fetch('api/me',{headers:authHeader()}).then(r=>{if(r.status===401)logout('Your login expired. Please log in again.')}).catch(()=>{});
+async function job(path,options={}){
+  const read=async r=>{const d=await r.json().catch(()=>({}));
+    if(r.status===401&&AUTH){logout('Your login expired. Please log in again.');throw new Error('Your login expired. Please log in again.')}
+    if(!r.ok)throw new Error(typeof d.detail==='string'?d.detail:'The request failed.');return d};
+  const {job}=await read(await fetch('api/'+path,{...options,headers:{...options.headers,...authHeader()}}));
   for(;;){await new Promise(r=>setTimeout(r,1500));const j=await read(await fetch('api/jobs/'+job));
     if(j.status==='done')return j.result;if(j.status==='error')throw new Error(j.error)}
 }
@@ -202,7 +214,7 @@ const jsonPost=body=>({method:'POST',headers:{'Content-Type':'application/json'}
 let view='learn', L=null;
 function header(){
   tick();
-  const tabs=[['learn','Learn'],['stories','Stories'],['games','Games'],['practice','Practice'],['abc','Alphabet'],['words','Phrasebook'],...(AI?[['chat','Chat']]:[]),['me','Progress']];
+  const tabs=[['learn','Learn'],['stories','Stories'],['games','Games'],['practice','Practice'],['abc','Alphabet'],['words','Phrasebook'],...(CONFIGURED?[['chat','Chat']]:[]),['me','Progress'],...(SERVER?[['account',AUTH?'Account':'Log in']]:[])];
   return [el('div',{class:'stats'},el('span',{class:'brand',lang:'mk'},'Зборче'),
       el('span',{title:'Day streak'},`🔥 ${S.streak}`),el('span',{title:'Experience points'},`★ ${S.xp}`),el('span',{title:'Hearts'},`♥ ${S.hearts}`)),
     el('nav',{},tabs.map(([k,t])=>btn(t,()=>{view=k;story=null;game='';render()},{'aria-current':view===k?'page':false}))),
@@ -211,7 +223,7 @@ function header(){
 function render(){
   if(view==='lesson')return lesson();
   clearInterval(timer);
-  app.replaceChildren(...header(),...({learn,stories,games,practice,abc,words,chat,me}[view])().filter(Boolean));
+  app.replaceChildren(...header(),...({learn,stories,games,practice,abc,words,chat,me,account}[view])().filter(Boolean));
 }
 const doneCount=u=>KINDS.filter((_,k)=>S.done[`${u}-${k}`]).length;
 function learn(){
@@ -240,10 +252,12 @@ function practice(){
 }
 function speakCard(){
   const mic=!!(navigator.mediaDevices&&window.MediaRecorder);
-  const problem=!AI?'Speaking needs the AI server: set LITELLM_API_KEY and QWEN_MODEL, then restart.'
+  const problem=!CONFIGURED?'Speaking needs the AI server: set LITELLM_API_KEY and QWEN_MODEL, then restart.'
+    :!AUTH?'Log in to use speaking.'
     :!mic?'The microphone only works on https:// or http://localhost. Open the app that way.':'';
   return el('div',{class:'card'},el('h2',{},'Speaking'),el('p',{},'Say 5 short phrases out loud. The app listens and marks each word.'),
-    problem?el('p',{class:'muted'},problem):null,btn('Start speaking',()=>begin('speak'),{class:'primary',disabled:!!problem}));
+    problem?el('p',{class:'muted'},problem):null,el('div',{class:'row'},btn('Start speaking',()=>begin('speak'),{class:'primary',disabled:!!problem}),
+      CONFIGURED&&!AUTH?btn('Log in',()=>{view='account';render()},{class:'small'}):null));
 }
 function abc(){
   return [el('h1',{},'Alphabet'),el('p',{class:'muted'},'31 letters, one sound each.'),
@@ -271,8 +285,44 @@ function me(){
     el('h2',{},'Badges'),el('div',{class:'abc badges'},BADGES.map(([n,d,got])=>el('div',{class:got()?'got':''},el('b',{},got()?'★':'☆'),n,el('span',{class:'latin'},d)))),
     el('div',{class:'row'},toggle,btn(S.sound?'Turn sounds off':'Turn sounds on',()=>{S.sound=!S.sound;save();render()}),btn(resetAsk?'Yes, erase my progress':'Reset progress',()=>{if(resetAsk){S=fresh();save()}resetAsk=!resetAsk;render()}))];
 }
+const needLogin=(title,text)=>[el('h1',{},title),el('div',{class:'card'},el('p',{},text),
+  el('p',{class:'small muted'},'Lessons, stories and games work without an account.'),
+  btn('Log in or create an account',()=>{view='account';render()},{class:'primary'}))];
+let authMode='login',authNote='';
+function account(){
+  const note=authNote;authNote='';
+  if(AUTH)return [el('h1',{},'Account'),
+    el('div',{class:'card'},el('p',{},`Logged in as ${AUTH.username}.`),
+      el('p',{class:'small muted'},'You stay logged in in this browser until you log out. AI chat, mistake explanations and speaking practice are unlocked.'),
+      btn('Log out',()=>{const h=authHeader();logout();fetch('api/logout',{method:'POST',headers:h}).catch(()=>{})}))];
+  const reg=authMode==='register';
+  const field=(id,label,type,auto)=>el('input',{id,type,placeholder:label,'aria-label':label,autocomplete:auto,autocapitalize:'off',maxlength:id==='user'?30:128,style:'margin-bottom:10px'});
+  const user=field('user','Username','text','username'),pass=field('pass','Password','password',reg?'new-password':'current-password'),
+    pass2=reg?field('pass2','Repeat password','password','new-password'):null;
+  const msg=el('div'),submit=el('button',{class:'primary'},reg?'Create account':'Log in');
+  const form=el('form',{onsubmit:async e=>{e.preventDefault();
+    const username=user.value.trim(),password=pass.value;
+    const fail=t=>msg.replaceChildren(el('div',{class:'fb no',role:'alert'},t));
+    if(reg){
+      if(!/^[A-Za-z0-9_.-]{3,30}$/.test(username))return fail('Username: 3 to 30 letters, digits, dots, dashes or underscores.');
+      if(password.length<6)return fail('Password must be at least 6 characters.');
+      if(password!==pass2.value)return fail('The two passwords are different.');
+    }else if(!username||!password)return fail('Enter your username and password.');
+    submit.disabled=true;msg.replaceChildren();
+    try{
+      const r=await fetch('api/'+(reg?'register':'login'),jsonPost({username,password}));
+      const d=await r.json().catch(()=>({}));
+      if(!r.ok)throw new Error(typeof d.detail==='string'?d.detail:'Something went wrong. Please try again.');
+      saveAuth({token:d.token,username:d.username});setAI();render();
+    }catch(err){fail(err instanceof TypeError?'Could not reach the server.':err.message);submit.disabled=false}
+  }},user,pass,pass2,msg,el('div',{class:'row'},submit,btn(reg?'I already have an account':'Create an account',()=>{authMode=reg?'login':'register';render()},{class:'small'})));
+  return [el('h1',{},reg?'Create an account':'Log in'),
+    el('p',{class:'muted'},'Log in to unlock AI chat, mistake explanations and speaking practice. Lessons, stories and games work without an account.'),
+    note?el('div',{class:'fb no',role:'status'},note):null,el('div',{class:'card'},form)];
+}
 let convo=[],scene='cafe',busy=false,chatErr='',draft='';
 function chat(){
+  if(!AUTH)return needLogin('Chat practice','Log in to chat with the AI.');
   const scenes={cafe:'At a café',market:'At the market',meet:'Meeting someone',road:'Asking directions'};
   const input=el('input',{id:'say',placeholder:'Speak or write in Macedonian',maxlength:500,'aria-label':'Your message'});
   input.value=draft;input.addEventListener('input',()=>draft=input.value);
