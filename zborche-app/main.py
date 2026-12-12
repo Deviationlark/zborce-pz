@@ -4,15 +4,19 @@ The browser never sees the API key. Slow AI calls run as "jobs": the page starts
 (POST /api/chat ...) and polls GET /api/jobs/<id> until it is done.
 """
 import asyncio
+import hashlib
 import os
+import re
 import subprocess
 import time
 import uuid
+from pathlib import Path
 from typing import Literal
 
 import httpx
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -22,12 +26,16 @@ BASE = os.getenv("LITELLM_BASE_URL", "https://litellm.vezilka.ai/v1").rstrip("/"
 KEY = os.getenv("LITELLM_API_KEY", "")
 CHAT_MODEL = os.getenv("QWEN_MODEL", "")
 ASR_MODEL = os.getenv("ASR_MODEL", "whisper")
+ASR_LANG = os.getenv("ASR_LANG", "mk")  # tells Whisper the learner speaks Macedonian; empty = auto-detect
+TTS_MODEL = os.getenv("TTS_MODEL", "omnivoice")  # text-to-speech model on the gateway; empty = feature off
+TTS_VOICE = os.getenv("TTS_VOICE", "")  # OmniVoice uses an empty voice
+AUDIO_DIR = Path(os.getenv("DATA_DIR", "data")) / "tts"  # generated clips are cached here
 
 app = FastAPI()
 jobs: dict[str, dict] = {}
 tasks: set = set()
 # every shared model accepts ONE request at a time, so each kind gets its own queue
-locks = {"chat": asyncio.Lock(), "asr": asyncio.Lock()}
+locks = {"chat": asyncio.Lock(), "asr": asyncio.Lock(), "tts": asyncio.Lock()}
 
 
 def configured() -> bool:
@@ -39,7 +47,7 @@ def need_ai():
         raise HTTPException(503, "AI features are not configured on the server.")
 
 
-async def post(lock: str, path: str, **kw) -> dict:
+async def post(lock: str, path: str, raw: bool = False, **kw):
     """POST to LiteLLM, one at a time per model, retrying shared-server hiccups."""
     async with locks[lock]:
         last = "The AI server did not answer."
@@ -52,7 +60,7 @@ async def post(lock: str, path: str, **kw) -> dict:
                     await asyncio.sleep(2 * 2**attempt)
                     continue
                 r.raise_for_status()
-                return r.json()
+                return r.content if raw else r.json()
             except httpx.HTTPStatusError as e:
                 raise RuntimeError(f"The AI server refused the request (HTTP {e.response.status_code}).")
             except httpx.HTTPError:
@@ -65,7 +73,8 @@ async def ask(system: str, messages: list[dict]) -> str:
     d = await post("chat", "chat/completions", json={
         "model": CHAT_MODEL,
         "messages": [{"role": "system", "content": system}, *messages],
-        "max_tokens": 32768,  # the model thinks first; a small limit gives an empty answer
+        "max_tokens": 32768,  # if the model thinks anyway, a small limit gives an empty answer
+        "chat_template_kwargs": {"enable_thinking": False},  # skip Qwen4's reasoning step: answers come sooner
     })
     text = (d["choices"][0]["message"].get("content") or "").strip()
     if not text:
@@ -95,7 +104,7 @@ def new_job(coro) -> dict:
 # ---------- endpoints the page calls ----------
 @app.get("/api/health")
 def health():
-    return {"configured": configured()}
+    return {"configured": configured(), "tts": configured() and bool(TTS_MODEL)}
 
 
 @app.get("/api/jobs/{jid}")
@@ -172,7 +181,7 @@ def to_wav(data: bytes) -> bytes:
 async def transcribe(data: bytes) -> str:
     wav = await asyncio.to_thread(to_wav, data)
     d = await post("asr", "audio/transcriptions",
-                   data={"model": ASR_MODEL}, files={"file": ("speech.wav", wav, "audio/wav")})
+                   data={"model": ASR_MODEL, **({"language": ASR_LANG} if ASR_LANG else {})}, files={"file": ("speech.wav", wav, "audio/wav")})
     return (d.get("text") or "").strip()
 
 
@@ -183,6 +192,45 @@ async def speech(file: UploadFile = File(...)):
     if not data or len(data) > 5_000_000:
         raise HTTPException(400, "The recording is empty or too long.")
     return new_job(transcribe(data))
+
+
+class TtsIn(BaseModel):
+    text: str = Field(min_length=1, max_length=200)
+
+
+@app.post("/api/tts")
+async def tts(body: TtsIn):
+    need_ai()
+    if not TTS_MODEL:
+        raise HTTPException(503, "Text to speech is not configured on the server.")
+    text = body.text.strip()
+    h = hashlib.sha256(f"{TTS_MODEL}|{TTS_VOICE}|{text}".encode()).hexdigest()[:32]
+    f = AUDIO_DIR / f"{h}.wav"
+    url = f"api/audio/{h}"
+    if f.exists():  # the same phrase is only ever generated once
+        return {"result": url}
+
+    async def make() -> str:
+        audio = await post("tts", "audio/speech", raw=True, json={
+            "model": TTS_MODEL, "voice": TTS_VOICE, "input": text, "response_format": "wav"})
+        if not audio:
+            raise RuntimeError("The AI server returned no audio.")
+        try:
+            AUDIO_DIR.mkdir(parents=True, exist_ok=True)
+            f.write_bytes(audio)
+        except OSError:
+            raise RuntimeError("Could not store the audio on the server.")
+        return url
+
+    return new_job(make())
+
+
+@app.get("/api/audio/{h}")
+def audio(h: str):
+    f = AUDIO_DIR / f"{h}.wav"
+    if not re.fullmatch(r"[0-9a-f]{32}", h) or not f.exists():
+        raise HTTPException(404, "Unknown audio.")
+    return FileResponse(f, media_type="audio/wav", headers={"Cache-Control": "public, max-age=31536000, immutable"})
 
 
 # must come last: serves the page itself at /

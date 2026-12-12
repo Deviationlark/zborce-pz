@@ -8,6 +8,9 @@ services:
       - LITELLM_API_KEY=${LITELLM_API_KEY}
       - QWEN_MODEL=${QWEN_MODEL}
       - ASR_MODEL=${ASR_MODEL:-whisper}
+      - ASR_LANG=${ASR_LANG:-mk}
+      - TTS_MODEL=${TTS_MODEL:-omnivoice}
+      - TTS_VOICE=${TTS_VOICE:-}
     volumes:
       - ./.stack-data:/app/data
     healthcheck:
