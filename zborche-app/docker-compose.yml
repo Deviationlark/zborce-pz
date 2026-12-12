@@ -2,19 +2,13 @@ services:
   web:
     build: .
     cpus: 1.0
-    mem_limit: 1g
+    mem_limit: 512m
     environment:
       - LITELLM_BASE_URL=${LITELLM_BASE_URL:-https://litellm.vezilka.ai/v1}
       - LITELLM_API_KEY=${LITELLM_API_KEY}
       - QWEN_MODEL=${QWEN_MODEL}
-      - ASR_MODEL=${ASR_MODEL:-whisper}
-      - ASR_LANG=${ASR_LANG:-mk}
-      - TTS_MODEL=${TTS_MODEL:-omnivoice}
-      - TTS_VOICE=${TTS_VOICE:-}
-    volumes:
-      - ./.stack-data:/app/data
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:3000/api/health"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health')"]
       interval: 30s
       timeout: 5s
       retries: 3
