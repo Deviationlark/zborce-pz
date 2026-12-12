@@ -61,6 +61,12 @@ details{margin-top:6px}
 .w.ok{background:var(--good-bg);border-color:var(--good)}.w.bad{background:var(--bad-bg);border-color:var(--bad)}
 button.rec{animation:pulse 1.2s infinite}@keyframes pulse{0%{box-shadow:0 0 0 0 var(--red)}70%{box-shadow:0 0 0 12px transparent}100%{box-shadow:0 0 0 0 transparent}}
 @media (prefers-reduced-motion:reduce){*{transition:none!important}button.rec{animation:none}}
+.tablewrap{overflow-x:auto;margin:12px 0}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+th,td{padding:8px 10px;text-align:right;border-bottom:1px solid var(--line);white-space:nowrap}
+th:nth-child(2),td:nth-child(2){text-align:left}
+th{font-size:13px;color:var(--muted);font-weight:700}
+tr.me td{background:var(--soft);font-weight:700}
 </style>
 <div id="app"></div>
 <script>
@@ -258,7 +264,7 @@ const jsonPost=body=>({method:'POST',headers:{'Content-Type':'application/json'}
 let view='learn', L=null;
 function header(){
   tick();
-  const tabs=[['learn','Learn'],['stories','Stories'],['games','Games'],['practice','Practice'],['abc','Alphabet'],['words','Phrasebook'],...(CONFIGURED?[['chat','Chat']]:[]),['me','Progress'],...(SERVER?[['account',AUTH?'Account':'Log in']]:[])];
+  const tabs=[['learn','Learn'],['stories','Stories'],['games','Games'],['practice','Practice'],['abc','Alphabet'],['words','Phrasebook'],...(CONFIGURED?[['chat','Chat']]:[]),...(SERVER?[['compare','Compare']]:[]),['me','Progress'],...(SERVER?[['account',AUTH?'Account':'Log in']]:[])];
   return [el('div',{class:'stats'},el('span',{class:'brand',lang:'mk'},'Зборче'),
       el('span',{title:'Day streak'},`🔥 ${S.streak}`),el('span',{title:'Experience points'},`★ ${S.xp}`),el('span',{title:'Hearts'},`♥ ${S.hearts}`)),
     el('nav',{},tabs.map(([k,t])=>btn(t,()=>{view=k;story=null;game='';render()},{'aria-current':view===k?'page':false}))),
@@ -267,7 +273,7 @@ function header(){
 function render(){
   if(view==='lesson')return lesson();
   clearInterval(timer);
-  app.replaceChildren(...header(),...({learn,stories,games,practice,abc,words,chat,me,account}[view])().filter(Boolean));
+  app.replaceChildren(...header(),...({learn,stories,games,practice,abc,words,chat,compare,me,account}[view])().filter(Boolean));
 }
 const doneCount=u=>KINDS.filter((_,k)=>S.done[`${u}-${k}`]).length;
 function learn(){
@@ -363,6 +369,34 @@ function account(){
   return [el('h1',{},reg?'Create an account':'Log in'),
     el('p',{class:'muted'},'Log in to unlock AI chat, mistake explanations and speaking practice. Lessons, stories and games work without an account.'),
     note?el('div',{class:'fb no',role:'status'},note):null,el('div',{class:'card'},form)];
+}
+let board=null,boardErr='',boardAt=0,boardBusy=false;
+async function loadBoard(){
+  if(boardBusy||Date.now()-boardAt<10000)return;
+  boardBusy=true;boardAt=Date.now();
+  try{
+    const r=await fetch('api/leaderboard',{headers:authHeader()});
+    if(r.status===401)return logout('Your login expired. Please log in again.');
+    if(!r.ok)throw new Error();
+    board=(await r.json()).learners;boardErr='';
+  }catch(e){boardErr='Could not load the table. Try again later.'}
+  finally{boardBusy=false}
+  if(view==='compare')render();
+}
+function compare(){
+  if(!AUTH)return needLogin('Compare progress','Log in to see how other learners are doing.');
+  loadBoard();
+  const head=['#','Learner','Level','XP','Streak','Lessons','Stories','Sprint'];
+  const rows=(board||[]).map((r,i)=>{
+    if(r.me)r={...r,xp:S.xp,streak:S.streak,lessons:Object.keys(S.done).length,stories:Object.keys(S.stories).length,best:S.best}; // my own row is always current
+    const cells=[i+1,r.username,Math.floor(r.xp/100)+1,r.xp,`🔥 ${r.streak}`,`${r.lessons}/${UNITS.length*3}`,`${r.stories}/${STORIES.length}`,r.best];
+    return el('tr',{class:r.me?'me':''},cells.map(c=>el('td',{},String(c))));
+  });
+  return [el('h1',{},'Compare progress'),
+    el('p',{class:'muted'},'Everyone with an account, ordered by XP. Only username and these numbers are shown.'),
+    boardErr?el('div',{class:'fb no',role:'alert'},boardErr):null,
+    board===null&&!boardErr?el('p',{class:'muted'},'Loading…'):
+    el('div',{class:'tablewrap'},el('table',{},el('thead',{},el('tr',{},head.map(h=>el('th',{scope:'col'},h)))),el('tbody',{},rows)))];
 }
 let convo=[],scene='cafe',busy=false,chatErr='',draft='';
 function chat(){

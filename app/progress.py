@@ -52,3 +52,25 @@ def put_progress(body: ProgressIn, user=Depends(current_user)):
         raise
     finally:
         c.close()
+
+@router.get("/leaderboard")
+def leaderboard(user=Depends(current_user)):
+    """Samo javni statistiki na site korisnici, podredeni po XP."""
+    rows = q("SELECT u.id, u.username, p.data FROM progress p JOIN users u ON u.id = p.user_id")
+    out = []
+    for r in rows:
+        try:
+            d = json.loads(r["data"])
+        except ValueError:
+            continue
+        out.append({
+            "username": r["username"],
+            "xp": int(d.get("xp") or 0),
+            "streak": int(d.get("streak") or 0),
+            "lessons": len(d.get("done") or {}),
+            "stories": len(d.get("stories") or {}),
+            "best": int(d.get("best") or 0),
+            "me": r["id"] == user["id"],
+        })
+    out.sort(key=lambda x: (-x["xp"], x["username"].lower()))
+    return {"learners": out[:50]}
