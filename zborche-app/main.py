@@ -5,8 +5,11 @@ The browser never sees the API key. Slow AI calls run as "jobs": the page starts
 """
 import asyncio
 import hashlib
+import hmac
 import os
 import re
+import secrets
+import sqlite3
 import subprocess
 import time
 import uuid
@@ -15,8 +18,7 @@ from typing import Literal
 
 import httpx
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -26,16 +28,12 @@ BASE = os.getenv("LITELLM_BASE_URL", "https://litellm.vezilka.ai/v1").rstrip("/"
 KEY = os.getenv("LITELLM_API_KEY", "")
 CHAT_MODEL = os.getenv("QWEN_MODEL", "")
 ASR_MODEL = os.getenv("ASR_MODEL", "whisper")
-ASR_LANG = os.getenv("ASR_LANG", "mk")  # tells Whisper the learner speaks Macedonian; empty = auto-detect
-TTS_MODEL = os.getenv("TTS_MODEL", "omnivoice")  # text-to-speech model on the gateway; empty = feature off
-TTS_VOICE = os.getenv("TTS_VOICE", "")  # OmniVoice uses an empty voice
-AUDIO_DIR = Path(os.getenv("DATA_DIR", "data")) / "tts"  # generated clips are cached here
 
 app = FastAPI()
 jobs: dict[str, dict] = {}
 tasks: set = set()
 # every shared model accepts ONE request at a time, so each kind gets its own queue
-locks = {"chat": asyncio.Lock(), "asr": asyncio.Lock(), "tts": asyncio.Lock()}
+locks = {"chat": asyncio.Lock(), "asr": asyncio.Lock()}
 
 
 def configured() -> bool:
@@ -47,7 +45,7 @@ def need_ai():
         raise HTTPException(503, "AI features are not configured on the server.")
 
 
-async def post(lock: str, path: str, raw: bool = False, **kw):
+async def post(lock: str, path: str, **kw) -> dict:
     """POST to LiteLLM, one at a time per model, retrying shared-server hiccups."""
     async with locks[lock]:
         last = "The AI server did not answer."
@@ -60,7 +58,7 @@ async def post(lock: str, path: str, raw: bool = False, **kw):
                     await asyncio.sleep(2 * 2**attempt)
                     continue
                 r.raise_for_status()
-                return r.content if raw else r.json()
+                return r.json()
             except httpx.HTTPStatusError as e:
                 raise RuntimeError(f"The AI server refused the request (HTTP {e.response.status_code}).")
             except httpx.HTTPError:
@@ -73,8 +71,7 @@ async def ask(system: str, messages: list[dict]) -> str:
     d = await post("chat", "chat/completions", json={
         "model": CHAT_MODEL,
         "messages": [{"role": "system", "content": system}, *messages],
-        "max_tokens": 32768,  # if the model thinks anyway, a small limit gives an empty answer
-        "chat_template_kwargs": {"enable_thinking": False},  # skip Qwen4's reasoning step: answers come sooner
+        "max_tokens": 32768,  # the model thinks first; a small limit gives an empty answer
     })
     text = (d["choices"][0]["message"].get("content") or "").strip()
     if not text:
@@ -101,10 +98,112 @@ def new_job(coro) -> dict:
     return {"job": jid}
 
 
+# ---------- accounts: SQLite file in data/ (docker-compose keeps that folder on a volume) ----------
+DATA = Path(os.getenv("DATA_DIR") or Path(__file__).parent / "data")
+DATA.mkdir(parents=True, exist_ok=True)
+SESSION_SECONDS = 90 * 24 * 3600
+
+
+def q(sql: str, args: tuple = (), one: bool = False):
+    """Run one SQL statement on its own short connection; plenty for an app this small."""
+    c = sqlite3.connect(DATA / "zborche.db")
+    c.row_factory = sqlite3.Row
+    try:
+        cur = c.execute(sql, args)
+        res = cur.fetchone() if one else cur.fetchall()
+        c.commit()
+        return res
+    finally:
+        c.close()
+
+
+q("CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE COLLATE NOCASE, "
+  "pw TEXT NOT NULL, created REAL NOT NULL)")
+q("CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, user_id INTEGER NOT NULL, expires REAL NOT NULL)")
+
+
+def hash_pw(password: str, salt: bytes | None = None) -> str:
+    salt = salt or os.urandom(16)
+    h = hashlib.scrypt(password.encode(), salt=salt, n=2**14, r=8, p=1, dklen=32)
+    return salt.hex() + ":" + h.hex()
+
+
+def check_pw(password: str, stored: str) -> bool:
+    return hmac.compare_digest(hash_pw(password, bytes.fromhex(stored.split(":")[0])), stored)
+
+
+DUMMY = hash_pw("x")  # a wrong username then takes as long as a wrong password
+
+
+def sha(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()  # only the hash of a token is stored
+
+
+def bearer(authorization: str) -> str:
+    return authorization.removeprefix("Bearer ").strip()
+
+
+def new_session(user_id: int) -> str:
+    token = secrets.token_urlsafe(32)
+    q("DELETE FROM sessions WHERE expires < ?", (time.time(),))
+    q("INSERT INTO sessions VALUES (?, ?, ?)", (sha(token), user_id, time.time() + SESSION_SECONDS))
+    return token
+
+
+def current_user(authorization: str = Header(default="")):
+    token = bearer(authorization)
+    row = q("SELECT u.id, u.username FROM sessions s JOIN users u ON u.id = s.user_id "
+            "WHERE s.token = ? AND s.expires > ?", (sha(token), time.time()), one=True) if token else None
+    if not row:
+        raise HTTPException(401, "Please log in.")
+    return row
+
+
+class AuthIn(BaseModel):
+    username: str = Field(max_length=30)
+    password: str = Field(max_length=128)
+
+
+# plain "def" on purpose: FastAPI runs these in a thread, so the slow password hashing does not block the AI jobs
+@app.post("/api/register")
+def register(body: AuthIn):
+    name = body.username.strip()
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{3,30}", name):
+        raise HTTPException(400, "Username: 3 to 30 letters, digits, dots, dashes or underscores.")
+    if len(body.password) < 6:
+        raise HTTPException(400, "Password must be at least 6 characters.")
+    try:
+        q("INSERT INTO users (username, pw, created) VALUES (?, ?, ?)", (name, hash_pw(body.password), time.time()))
+    except sqlite3.IntegrityError:
+        raise HTTPException(409, "That username is already taken.")
+    user = q("SELECT id, username FROM users WHERE username = ?", (name,), one=True)
+    return {"token": new_session(user["id"]), "username": user["username"]}
+
+
+@app.post("/api/login")
+def login(body: AuthIn):
+    user = q("SELECT id, username, pw FROM users WHERE username = ?", (body.username.strip(),), one=True)
+    ok = check_pw(body.password, user["pw"] if user else DUMMY)
+    if not (user and ok):
+        raise HTTPException(401, "Wrong username or password.")
+    return {"token": new_session(user["id"]), "username": user["username"]}
+
+
+@app.get("/api/me")
+def whoami(user=Depends(current_user)):
+    return {"username": user["username"]}
+
+
+@app.post("/api/logout")
+def logout(authorization: str = Header(default="")):
+    q("DELETE FROM sessions WHERE token = ?", (sha(bearer(authorization)),))
+    return {"ok": True}
+
+
 # ---------- endpoints the page calls ----------
 @app.get("/api/health")
 def health():
-    return {"configured": configured(), "tts": configured() and bool(TTS_MODEL)}
+    return {"configured": configured()}
 
 
 @app.get("/api/jobs/{jid}")
@@ -134,7 +233,7 @@ class ChatIn(BaseModel):
 
 
 @app.post("/api/chat")
-async def chat(body: ChatIn):
+async def chat(body: ChatIn, user=Depends(current_user)):
     need_ai()
     system = (
         f"You play a friendly local in North Macedonia. Scene: {SCENES.get(body.scenario, SCENES['cafe'])}. "
@@ -154,7 +253,7 @@ class ExplainIn(BaseModel):
 
 
 @app.post("/api/explain")
-async def explain(body: ExplainIn):
+async def explain(body: ExplainIn, user=Depends(current_user)):
     need_ai()
     system = (
         "You are a patient Macedonian teacher for English speakers. In two or three short English sentences, "
@@ -181,56 +280,17 @@ def to_wav(data: bytes) -> bytes:
 async def transcribe(data: bytes) -> str:
     wav = await asyncio.to_thread(to_wav, data)
     d = await post("asr", "audio/transcriptions",
-                   data={"model": ASR_MODEL, **({"language": ASR_LANG} if ASR_LANG else {})}, files={"file": ("speech.wav", wav, "audio/wav")})
+                   data={"model": ASR_MODEL}, files={"file": ("speech.wav", wav, "audio/wav")})
     return (d.get("text") or "").strip()
 
 
 @app.post("/api/speech")
-async def speech(file: UploadFile = File(...)):
+async def speech(file: UploadFile = File(...), user=Depends(current_user)):
     need_ai()
     data = await file.read()
     if not data or len(data) > 5_000_000:
         raise HTTPException(400, "The recording is empty or too long.")
     return new_job(transcribe(data))
-
-
-class TtsIn(BaseModel):
-    text: str = Field(min_length=1, max_length=200)
-
-
-@app.post("/api/tts")
-async def tts(body: TtsIn):
-    need_ai()
-    if not TTS_MODEL:
-        raise HTTPException(503, "Text to speech is not configured on the server.")
-    text = body.text.strip()
-    h = hashlib.sha256(f"{TTS_MODEL}|{TTS_VOICE}|{text}".encode()).hexdigest()[:32]
-    f = AUDIO_DIR / f"{h}.wav"
-    url = f"api/audio/{h}"
-    if f.exists():  # the same phrase is only ever generated once
-        return {"result": url}
-
-    async def make() -> str:
-        audio = await post("tts", "audio/speech", raw=True, json={
-            "model": TTS_MODEL, "voice": TTS_VOICE, "input": text, "response_format": "wav"})
-        if not audio:
-            raise RuntimeError("The AI server returned no audio.")
-        try:
-            AUDIO_DIR.mkdir(parents=True, exist_ok=True)
-            f.write_bytes(audio)
-        except OSError:
-            raise RuntimeError("Could not store the audio on the server.")
-        return url
-
-    return new_job(make())
-
-
-@app.get("/api/audio/{h}")
-def audio(h: str):
-    f = AUDIO_DIR / f"{h}.wav"
-    if not re.fullmatch(r"[0-9a-f]{32}", h) or not f.exists():
-        raise HTTPException(404, "Unknown audio.")
-    return FileResponse(f, media_type="audio/wav", headers={"Cache-Control": "public, max-age=31536000, immutable"})
 
 
 # must come last: serves the page itself at /
