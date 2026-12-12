@@ -501,19 +501,36 @@ const ico=(name,off)=>{const n=el('span',{class:'ico'+(off?' off':''),'aria-hidd
 const stat=(name,val,label,off)=>el('span',{class:'stat',title:label,'aria-label':`${label}: ${val}`},ico(name,off),el('span',{class:'num'},String(val)));
 const mkText=(s,cls='')=>el('span',{class:cls,lang:'mk'},s,S.latin?el('span',{class:'latin',lang:'mk-Latn'},latin(s)):null);
 
-// speech: only offered when the device really has a Macedonian voice
+// speech: server text-to-speech when it is configured, otherwise a Macedonian voice on the device
 const voice=()=>window.speechSynthesis?.getVoices().find(v=>v.lang.toLowerCase().startsWith('mk'));
 window.speechSynthesis?.getVoices();
-const say=text=>{const u=new SpeechSynthesisUtterance(text);u.voice=voice();u.lang='mk-MK';u.rate=.85;speechSynthesis.cancel();speechSynthesis.speak(u)};
-const speaker=text=>voice()?btn('▶ Listen',()=>say(text),{class:'small'}):null;
+let TTS=false;
+const canSpeak=()=>TTS||!!voice();
+const clips=new Map(),player=new Audio();
+const clip=text=>{if(!clips.has(text))clips.set(text,job('tts',jsonPost({text})).catch(err=>{clips.delete(text);throw err}));return clips.get(text)};
+function say(text,note){
+  if(TTS){clip(text).then(url=>{player.src=url;return player.play()}).catch(err=>{if(note)note.textContent=err.message||'Could not play the audio.'});return}
+  const u=new SpeechSynthesisUtterance(text);u.voice=voice();u.lang='mk-MK';u.rate=.85;speechSynthesis.cancel();speechSynthesis.speak(u);
+}
+const speaker=text=>canSpeak()?btn('▶ Listen',()=>say(text),{class:'small'}):null;
+const canMic=()=>AI&&!!navigator.mediaDevices&&!!window.MediaRecorder;
+// starts recording; calls onDone with a FormData ready for POST api/speech when stop() is called on the result
+async function record(onDone){
+  const stream=await navigator.mediaDevices.getUserMedia({audio:true});
+  const parts=[],rec=new MediaRecorder(stream);
+  rec.ondataavailable=ev=>parts.push(ev.data);
+  rec.onstop=()=>{stream.getTracks().forEach(t=>t.stop());const f=new FormData();f.append('file',new Blob(parts),'speech.webm');onDone(f)};
+  rec.start();return rec;
+}
 
 // AI features exist only when the app runs on its own server
 let AI=false;
-fetch('api/health').then(r=>r.json()).then(j=>{AI=!!j.configured;if(AI&&view!=='lesson')render()}).catch(()=>{});
+fetch('api/health').then(r=>r.json()).then(j=>{AI=!!j.configured;TTS=!!j.tts;if(AI&&view!=='lesson')render()}).catch(()=>{});
 async function job(path,options){
   const read=async r=>{const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(typeof d.detail==='string'?d.detail:'The request failed.');return d};
-  const {job}=await read(await fetch('api/'+path,options));
-  for(;;){await new Promise(r=>setTimeout(r,1500));const j=await read(await fetch('api/jobs/'+job));
+  const first=await read(await fetch('api/'+path,options));
+  if('result' in first)return first.result;
+  for(;;){await new Promise(r=>setTimeout(r,1500));const j=await read(await fetch('api/jobs/'+first.job));
     if(j.status==='done')return j.result;if(j.status==='error')throw new Error(j.error)}
 }
 const jsonPost=body=>({method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
@@ -580,22 +597,33 @@ function me(){
       el('p',{class:'small muted'},'A lost heart returns after 30 minutes. Progress is saved in this browser only.')),
     el('div',{class:'row'},toggle,btn(resetAsk?'Yes, erase my progress':'Reset progress',()=>{if(resetAsk){S=fresh();save()}resetAsk=!resetAsk;render()}))];
 }
+const mkLines=t=>t.split('\n').filter(l=>/[\u0400-\u04FF]/.test(l)&&!/^\s*[\[(]/.test(l)&&!/^correction/i.test(l)).join(' ').slice(0,200);
 let convo=[],scene='cafe',busy=false,chatErr='',draft='';
 function chat(){
   const scenes={cafe:'At a café',market:'At the market',meet:'Meeting someone',road:'Asking directions'};
   const input=el('input',{id:'say',placeholder:'Write in Macedonian, Latin letters are fine',maxlength:500,'aria-label':'Your message'});
   input.value=draft;input.addEventListener('input',()=>draft=input.value);
+  const note=el('p',{class:'small muted',role:'status'});let rec=null;
+  const mic=canMic()?btn('🎤 Speak',async()=>{
+    if(rec){rec.stop();return}
+    try{rec=await record(async f=>{rec=null;if(!mic.isConnected)return;mic.disabled=true;mic.textContent='🎤 Speak';note.textContent='Listening to your recording…';
+        try{const t=await job('speech',{method:'POST',body:f});if(!mic.isConnected)return;input.value=draft=(input.value+' '+t).trim();note.textContent='';input.focus()}
+        catch(err){note.textContent=err.message}
+        mic.disabled=false});
+      mic.textContent='■ Stop'}
+    catch(err){note.textContent='The microphone is not available.'}
+  },{disabled:busy}):null;
   const form=el('form',{class:'row',onsubmit:async e=>{e.preventDefault();const content=input.value.trim();if(!content||busy)return;
     convo.push({role:'user',content});draft='';busy=true;chatErr='';const mine=convo;render();
     try{const r=await job('chat',jsonPost({scenario:scene,messages:mine.slice(-10)}));mine.push({role:'assistant',content:r})}
     catch(err){chatErr=err.message;draft=mine.pop().content}
     busy=false;if(view==='chat')render()}},
-    el('div',{style:'flex:1;min-width:200px'},input),el('button',{class:'primary',disabled:busy},'Send'));
+    el('div',{style:'flex:1;min-width:200px'},input),mic,el('button',{class:'primary',disabled:busy},'Send'));
   return [el('h1',{},'Chat practice'),el('p',{class:'muted'},'The AI plays a local and corrects you in English. It can make mistakes.'),
     el('div',{class:'row'},Object.entries(scenes).map(([k,t])=>btn(t,()=>{scene=k;convo=[];chatErr='';render()},{class:scene===k?'sel':'',disabled:busy}))),
-    ...convo.map(m=>el('div',{class:'card msg '+m.role},m.content)),
+    ...convo.map(m=>el('div',{class:'card msg '+m.role},m.content,m.role==='assistant'?speaker(mkLines(m.content)):null)),
     busy?el('p',{class:'muted'},'Thinking… this can take a minute.'):null,
-    chatErr?el('div',{class:'fb no'},chatErr):null,form];
+    chatErr?el('div',{class:'fb no'},chatErr):null,form,note];
 }
 
 // ---------- lessons ----------
@@ -616,25 +644,25 @@ function makeExercises(items,pool,speak){
   });
   const w=items.filter(x=>!x.sent);
   if(w.length>=4)ex.splice(ex.length/2|0,0,{type:'match',pairs:sample(w,4)});
-  if(voice()&&items.length)ex.push({type:'listen',x:sample(items,1)[0]});
-  if(speak&&AI&&navigator.mediaDevices&&window.MediaRecorder)ex.push({type:'speak',x:sample(items,1)[0]});
+  if(canSpeak()&&items.length){const [a,b]=sample(items,2);ex.push({type:'listen',x:a});if(b)ex.push({type:'dictate',x:b})}
+  if(speak&&canMic())sample(items,Math.min(speak,items.length)).forEach(x=>ex.push({type:'speak',x}));
   return ex;
 }
 function begin(u,k){
   tick();
   let ex, practiceMode=typeof u!=='number';
   if(!practiceMode&&S.hearts===0){view='practice';return render()}
-  if(u==='weak'){const items=sample(ALL.filter(x=>S.weak[x.mk]),10);ex=makeExercises(items,ALL,false)}
+  if(u==='weak'){const items=sample(ALL.filter(x=>S.weak[x.mk]),10);ex=makeExercises(items,ALL,0)}
   else if(u==='mix'){const started=UNITS.filter((_,i)=>i<=S.open||doneCount(i));
-    const pool=started.flatMap(x=>[...x.words,...x.sents]);ex=makeExercises(sample(pool,10),pool.length>8?pool:ALL,false)}
+    const pool=started.flatMap(x=>[...x.words,...x.sents]);ex=makeExercises(sample(pool,10),pool.length>8?pool:ALL,1)}
   else if(u===0){
     const groups=[LETTERS.filter(l=>'АЕЈКМОТСЗ'.includes(l[0])),LETTERS.filter(l=>!'АЕЈКМОТСЗ'.includes(l[0]))];
     if(k<2){ex=sample(groups[k],10).map(([c,l])=>({type:'letter',c,l,opts:shuffle([l,...sample(LETTERS.map(p=>p[1]).filter(p=>p!==l),3)])}))}
-    else ex=makeExercises(sample(UNITS[0].words,10),UNITS[0].words,false);
+    else ex=makeExercises(sample(UNITS[0].words,10),UNITS[0].words,1);
   }else{
     const unit=UNITS[u];
     const items=k===0?sample(unit.words,8):k===1?unit.sents:sample([...unit.words,...unit.sents],10);
-    ex=makeExercises(items,[...unit.words,...unit.sents,...ALL],k===2);
+    ex=makeExercises(items,[...unit.words,...unit.sents,...ALL],k===0?1:2);
   }
   L={u,k,queue:ex,total:ex.length,right:0,wrong:0,practiceMode};view='lesson';lesson();
 }
@@ -722,28 +750,33 @@ function lesson(){
   }else if(e.type==='listen'){
     title('What did you hear?');
     const opts=shuffle([e.x,...sample(ALL.filter(p=>p.mk!==e.x.mk&&!!p.sent===!!e.x.sent),3)]);
-    body.append(btn('▶ Play',()=>say(e.x.mk),{class:'primary','data-keep':true}),
+    const note=el('p',{class:'muted',role:'status'});if(TTS)clip(e.x.mk).catch(()=>{});
+    body.append(btn('▶ Play',()=>say(e.x.mk,note),{class:'primary','data-keep':true}),note,
       el('div',{class:'opts'},opts.map(o=>btn(o.mk,ev=>{ev.currentTarget.classList.add(o===e.x?'right':'wrong');result(o===e.x,e.x.mk,o.mk)},{lang:'mk'}))));
+  }else if(e.type==='dictate'){
+    title('Type what you hear');
+    const note=el('p',{class:'muted',role:'status'});if(TTS)clip(e.x.mk).catch(()=>{});
+    const input=el('input',{id:'answer',placeholder:'Cyrillic or Latin letters','aria-label':'What you heard',autocomplete:'off',autocapitalize:'off'});
+    body.append(btn('▶ Play',()=>say(e.x.mk,note),{class:'primary','data-keep':true}),note,
+      el('form',{onsubmit:ev=>{ev.preventDefault();if(input.value.trim())result(normLatin(input.value)===normLatin(e.x.mk),e.x.mk,input.value)}},input,
+        el('div',{class:'row',style:'margin-top:10px'},el('button',{class:'primary'},'Check'))));
   }else if(e.type==='speak'){
     title('Say it out loud');body.append(mkText(e.x.mk,'mk'),el('p',{class:'muted'},e.x.en));
-    const note=el('p',{class:'muted'});let rec=null;
+    const note=el('p',{class:'muted',role:'status'});let rec=null;
     const skip=btn('Skip speaking',()=>{L.queue.shift();L.total--;next()});
     const mic=btn('● Record',async()=>{
       if(rec){rec.stop();return}
-      try{const stream=await navigator.mediaDevices.getUserMedia({audio:true});const parts=[];rec=new MediaRecorder(stream);
-        rec.ondataavailable=ev=>parts.push(ev.data);
-        rec.onstop=async()=>{stream.getTracks().forEach(t=>t.stop());rec=null;if(!mic.isConnected)return;mic.disabled=true;note.textContent='Listening to your recording…';
-          const form=new FormData();form.append('file',new Blob(parts),'speech.webm');
+      try{rec=await record(async form=>{rec=null;if(!mic.isConnected)return;mic.disabled=true;mic.textContent='● Record';note.textContent='Listening to your recording…';
           try{const heard=await job('speech',{method:'POST',body:form});if(!mic.isConnected)return;note.textContent=`Heard: ${heard}`;
             // speech recognition is imperfect, so half of the words is enough
             const want=normLatin(e.x.mk).split(' '),got=new Set(normLatin(heard).split(' '));
             if(want.filter(t=>got.has(t)).length>=Math.ceil(want.length/2))result(true,e.x.mk);
             else{mic.disabled=false;mic.textContent='● Try again'}}
-          catch(err){note.textContent=err.message;mic.disabled=false;mic.textContent='● Record'}};
-        rec.start();mic.textContent='■ Stop';}
+          catch(err){note.textContent=err.message;mic.disabled=false}});
+        mic.textContent='■ Stop'}
       catch(err){note.textContent='The microphone is not available. You can skip this one.'}
     },{class:'primary'});
-    body.append(el('div',{class:'row'},mic,skip),note);
+    body.append(el('div',{class:'row'},mic,speaker(e.x.mk),skip),note);
   }
 }
 render();
