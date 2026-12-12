@@ -53,9 +53,10 @@ def put_progress(body: ProgressIn, user=Depends(current_user)):
     finally:
         c.close()
 
+
 @router.get("/leaderboard")
 def leaderboard(user=Depends(current_user)):
-    """Samo javni statistiki na site korisnici, podredeni po XP."""
+    """Public stats of all learners, ordered by XP."""
     rows = q("SELECT u.id, u.username, p.data FROM progress p JOIN users u ON u.id = p.user_id")
     out = []
     for r in rows:
