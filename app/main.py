@@ -10,7 +10,7 @@ from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
-from . import auth, llm
+from . import auth, llm, progress
 
 PAGE = (Path(__file__).parent / "static" / "page.html").read_text("utf-8")
 HTML = ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
@@ -25,6 +25,7 @@ SCENES = {"cafe": "You are a waiter in a café in Skopje.", "market": "You are a
 
 app = FastAPI(title="Зборче")
 app.include_router(auth.router)
+app.include_router(progress.router)
 jobs: dict[str, dict] = {}
 tasks: set[asyncio.Task] = set()
 

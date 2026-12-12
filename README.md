@@ -22,9 +22,11 @@ Speaking exercises record up to 8 seconds, `whisper` transcribes them in Macedon
 ## Accounts
 Learners can register and log in (Log in tab). Chat, speaking and "Explain my mistake" need a login; lessons, stories and games do not. Users and sessions are stored in SQLite (`data/zborche.db`, kept on the `./.stack-data` volume), passwords as scrypt hashes. The browser keeps only the login token in localStorage (`zborche-auth`).
 
+Progress of a logged-in learner is also saved to the account (`/api/progress`), so it follows them to other devices. Guest progress is uploaded on first login. If two copies exist, the one with more XP wins; later saves overwrite the older copy.
+
 ## RepoRun
 Push to GitHub, add the stack's deploy key (read-only), set `LITELLM_API_KEY` and `QWEN_MODEL` under Environment, Validate, Deploy.
 
 ## Limits
-Progress is stored in the learner's browser. Listening exercises appear only on devices with a Macedonian voice.
+Progress is stored in the learner's browser, and also in their account when logged in. Listening exercises appear only on devices with a Macedonian voice.
 Have a native speaker review new content before adding it to `app/static/page.html`.

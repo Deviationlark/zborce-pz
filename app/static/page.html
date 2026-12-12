@@ -140,13 +140,57 @@ const KEY='zborche-v1', HEART_MS=30*60*1000;
 const fresh=()=>({xp:0,hearts:5,heartAt:0,streak:0,last:'',day:'',today:0,done:{},weak:{},open:0,latin:true,sound:true,perfect:0,stories:{},best:0,memory:0});
 let S=fresh();
 try{S={...S,...JSON.parse(localStorage.getItem(KEY)||'{}')}}catch(e){}
-const save=()=>{try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){}};
+const saveLocal=()=>{try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){}};
+const save=()=>{saveLocal();queuePush()};
 // account: only the login token is kept in localStorage, never the password
 const AUTH_KEY='zborche-auth';
 let AUTH=null;
 try{AUTH=JSON.parse(localStorage.getItem(AUTH_KEY)||'null');if(!AUTH||!AUTH.token||!AUTH.username)AUTH=null}catch(e){AUTH=null}
 const saveAuth=a=>{AUTH=a;try{a?localStorage.setItem(AUTH_KEY,JSON.stringify(a)):localStorage.removeItem(AUTH_KEY)}catch(e){}};
 const authHeader=()=>AUTH?{Authorization:'Bearer '+AUTH.token}:{};
+// ---- progress sync: a logged-in learner's progress is also kept on the server, so it follows them to other devices ----
+const SYNC_KEY='zborche-sync';
+let META={user:'',base:0,dirty:false},pushT=0,pending=false; // user: whose progress this device holds, base: server copy last seen
+try{META={...META,...JSON.parse(localStorage.getItem(SYNC_KEY)||'{}')}}catch(e){}
+const setMeta=m=>{META={...META,...m};try{localStorage.setItem(SYNC_KEY,JSON.stringify(META))}catch(e){}};
+const hasProgress=s=>s.xp>0||Object.keys(s.done||{}).length>0;
+const syncOn=()=>!!AUTH&&META.user===AUTH.username;
+function queuePush(){if(!syncOn())return;pending=true;setMeta({dirty:true});clearTimeout(pushT);pushT=setTimeout(()=>push(),1500)}
+function adopt(d){S={...fresh(),...d.data};saveLocal();setMeta({base:d.updated,dirty:false});if(view!=='lesson')render()}
+async function push(keep,tries=0){
+  if(!syncOn())return;
+  clearTimeout(pushT);pending=false;
+  try{
+    const r=await fetch('api/progress',{method:'PUT',keepalive:!!keep,headers:{'Content-Type':'application/json',...authHeader()},body:JSON.stringify({data:S,base:META.base})});
+    const d=await r.json().catch(()=>({}));
+    if(r.status===401)return logout('Your login expired. Please log in again.');
+    if(r.status===409&&d.data){ // another device saved in between: the copy with more XP wins
+      if(d.data.xp>S.xp)adopt(d);else if(tries<3){setMeta({base:d.updated});await push(keep,tries+1)}
+      return;
+    }
+    if(r.ok)setMeta({base:d.updated,dirty:pending});
+  }catch(e){} // offline: stays marked as unsaved and is sent with the next save or the next visit
+}
+async function syncDown(){
+  if(!AUTH||!SERVER)return;
+  const who=AUTH.username;
+  try{
+    const r=await fetch('api/progress',{headers:authHeader()});
+    if(r.status===401)return logout('Your login expired. Please log in again.');
+    if(!r.ok||!AUTH||AUTH.username!==who)return;
+    const d=await r.json();
+    if(META.user&&META.user!==who){setMeta({user:who});return adopt({data:d.data||{},updated:d.updated})} // this device holds another account's progress: never mix
+    const first=!(META.user===who&&META.base); // not linked yet: guest progress or a new device
+    setMeta({user:who});
+    if(!d.data){if(hasProgress(S))await push();return}
+    if(first||(META.dirty&&d.updated>META.base)){ // two copies exist: the one with more XP wins
+      if(d.data.xp>=S.xp)adopt(d);else{setMeta({base:d.updated});await push()}
+    }else if(d.updated>META.base)adopt(d); // another device saved newer progress
+    else if(META.dirty)await push(); // this device has changes the server never got
+  }catch(e){}
+}
+document.addEventListener('visibilitychange',()=>{if(document.hidden){if(META.dirty&&syncOn())push(true)}else syncDown()});
+addEventListener('pagehide',()=>{if(META.dirty&&syncOn())push(true)});
 const dayStr=(offset=0)=>{const d=new Date();d.setDate(d.getDate()+offset);return `${d.getFullYear()}-${d.getMonth()+1}-${d.getDate()}`};
 function tick(){
   while(S.hearts<5&&Date.now()-S.heartAt>=HEART_MS){S.hearts++;S.heartAt+=HEART_MS}
@@ -198,7 +242,7 @@ const speaker=text=>voice()?btn('▶ Listen',()=>say(text),{class:'small'}):null
 let AI=false,SERVER=false,CONFIGURED=false;
 const setAI=()=>{AI=CONFIGURED&&!!AUTH};
 function logout(note=''){saveAuth(null);setAI();authNote=note;convo=[];if(view!=='lesson')render()}
-fetch('api/health').then(r=>r.json()).then(j=>{SERVER=true;CONFIGURED=!!j.configured;setAI();if(view!=='lesson')render()}).catch(()=>{});
+fetch('api/health').then(r=>r.json()).then(j=>{SERVER=true;CONFIGURED=!!j.configured;setAI();if(view!=='lesson')render();syncDown()}).catch(()=>{});
 if(AUTH)fetch('api/me',{headers:authHeader()}).then(r=>{if(r.status===401)logout('Your login expired. Please log in again.')}).catch(()=>{});
 async function job(path,options={}){
   const read=async r=>{const d=await r.json().catch(()=>({}));
@@ -280,7 +324,7 @@ function me(){
   return [el('h1',{},'Progress'),
     el('div',{class:'card'},el('p',{},`Today: ${S.today} of 30 XP`),el('div',{class:'row'},el('div',{class:'bar'},el('i',{style:`width:${Math.min(100,S.today/.3)}%`}))),
       el('p',{},`Lessons finished: ${lessons} of ${total}`),el('p',{},`Streak: ${S.streak} days. Total: ${S.xp} XP.`),
-      el('p',{class:'small muted'},'A lost heart returns after 30 minutes. Progress is saved in this browser only.')),
+      el('p',{class:'small muted'},'A lost heart returns after 30 minutes. '+(AUTH?'Progress is saved to your account.':'Progress is saved in this browser only. Log in to keep it in your account.'))),
     el('div',{class:'card'},el('h2',{},`Level ${level()}`),el('div',{class:'row'},el('div',{class:'bar'},el('i',{style:`width:${S.xp%100}%`}))),el('p',{class:'small muted'},`${100-S.xp%100} XP to the next level`)),
     el('h2',{},'Badges'),el('div',{class:'abc badges'},BADGES.map(([n,d,got])=>el('div',{class:got()?'got':''},el('b',{},got()?'★':'☆'),n,el('span',{class:'latin'},d)))),
     el('div',{class:'row'},toggle,btn(S.sound?'Turn sounds off':'Turn sounds on',()=>{S.sound=!S.sound;save();render()}),btn(resetAsk?'Yes, erase my progress':'Reset progress',()=>{if(resetAsk){S=fresh();save()}resetAsk=!resetAsk;render()}))];
@@ -293,8 +337,8 @@ function account(){
   const note=authNote;authNote='';
   if(AUTH)return [el('h1',{},'Account'),
     el('div',{class:'card'},el('p',{},`Logged in as ${AUTH.username}.`),
-      el('p',{class:'small muted'},'You stay logged in in this browser until you log out. AI chat, mistake explanations and speaking practice are unlocked.'),
-      btn('Log out',()=>{const h=authHeader();logout();fetch('api/logout',{method:'POST',headers:h}).catch(()=>{})}))];
+      el('p',{class:'small muted'},'Your progress is saved to your account and follows you to other devices. You stay logged in in this browser until you log out. AI chat, mistake explanations and speaking practice are unlocked.'),
+      btn('Log out',async()=>{const h=authHeader();if(META.dirty)await push();logout();fetch('api/logout',{method:'POST',headers:h}).catch(()=>{})}))];
   const reg=authMode==='register';
   const field=(id,label,type,auto)=>el('input',{id,type,placeholder:label,'aria-label':label,autocomplete:auto,autocapitalize:'off',maxlength:id==='user'?30:128,style:'margin-bottom:10px'});
   const user=field('user','Username','text','username'),pass=field('pass','Password','password',reg?'new-password':'current-password'),
@@ -313,7 +357,7 @@ function account(){
       const r=await fetch('api/'+(reg?'register':'login'),jsonPost({username,password}));
       const d=await r.json().catch(()=>({}));
       if(!r.ok)throw new Error(typeof d.detail==='string'?d.detail:'Something went wrong. Please try again.');
-      saveAuth({token:d.token,username:d.username});setAI();render();
+      saveAuth({token:d.token,username:d.username});setAI();render();syncDown();
     }catch(err){fail(err instanceof TypeError?'Could not reach the server.':err.message);submit.disabled=false}
   }},user,pass,pass2,msg,el('div',{class:'row'},submit,btn(reg?'I already have an account':'Create an account',()=>{authMode=reg?'login':'register';render()},{class:'small'})));
   return [el('h1',{},reg?'Create an account':'Log in'),
