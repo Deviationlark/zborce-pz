@@ -24,8 +24,8 @@ Learners can register and log in (Log in tab). Chat, speaking and "Explain my mi
 
 Progress of a logged-in learner is also saved to the account (`/api/progress`), so it follows them to other devices. Guest progress is uploaded on first login. If two copies exist, the one with more XP wins; later saves overwrite the older copy.
 
-## Compare
-The Compare tab shows a table of all learners (username, level, XP, streak, lessons, stories, best sprint score) ordered by XP. It needs a login and exposes only those numbers.
+## Leaderboard
+The Leaderboard tab shows a table of all learners (username, level, XP, streak, lessons, stories, best sprint score) ordered by XP. It needs a login and exposes only those numbers.
 
 ## RepoRun
 Push to GitHub, add the stack's deploy key (read-only), set `LITELLM_API_KEY` and `QWEN_MODEL` under Environment, Validate, Deploy.

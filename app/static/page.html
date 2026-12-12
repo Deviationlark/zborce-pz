@@ -264,7 +264,7 @@ const jsonPost=body=>({method:'POST',headers:{'Content-Type':'application/json'}
 let view='learn', L=null;
 function header(){
   tick();
-  const tabs=[['learn','Learn'],['stories','Stories'],['games','Games'],['practice','Practice'],['abc','Alphabet'],['words','Phrasebook'],...(CONFIGURED?[['chat','Chat']]:[]),...(SERVER?[['compare','Compare']]:[]),['me','Progress'],...(SERVER?[['account',AUTH?'Account':'Log in']]:[])];
+  const tabs=[['learn','Learn'],['stories','Stories'],['games','Games'],['practice','Practice'],['abc','Alphabet'],['words','Phrasebook'],...(CONFIGURED?[['chat','Chat']]:[]),...(SERVER?[['compare','Leaderboard']]:[]),['me','Progress'],...(SERVER?[['account',AUTH?'Account':'Log in']]:[])];
   return [el('div',{class:'stats'},el('span',{class:'brand',lang:'mk'},'Зборче'),
       el('span',{title:'Day streak'},`🔥 ${S.streak}`),el('span',{title:'Experience points'},`★ ${S.xp}`),el('span',{title:'Hearts'},`♥ ${S.hearts}`)),
     el('nav',{},tabs.map(([k,t])=>btn(t,()=>{view=k;story=null;game='';render()},{'aria-current':view===k?'page':false}))),
@@ -384,7 +384,7 @@ async function loadBoard(){
   if(view==='compare')render();
 }
 function compare(){
-  if(!AUTH)return needLogin('Compare progress','Log in to see how other learners are doing.');
+  if(!AUTH)return needLogin('Leaderboard','Log in to see how other learners are doing.');
   loadBoard();
   const head=['#','Learner','Level','XP','Streak','Lessons','Stories','Sprint'];
   const rows=(board||[]).map((r,i)=>{
@@ -392,7 +392,7 @@ function compare(){
     const cells=[i+1,r.username,Math.floor(r.xp/100)+1,r.xp,`🔥 ${r.streak}`,`${r.lessons}/${UNITS.length*3}`,`${r.stories}/${STORIES.length}`,r.best];
     return el('tr',{class:r.me?'me':''},cells.map(c=>el('td',{},String(c))));
   });
-  return [el('h1',{},'Compare progress'),
+  return [el('h1',{},'Leaderboard'),
     el('p',{class:'muted'},'Everyone with an account, ordered by XP. Only username and these numbers are shown.'),
     boardErr?el('div',{class:'fb no',role:'alert'},boardErr):null,
     board===null&&!boardErr?el('p',{class:'muted'},'Loading…'):
