@@ -1,0 +1,14 @@
+services:
+  web:
+    build: .
+    cpus: 1.0
+    mem_limit: 512m
+    environment:
+      - LITELLM_BASE_URL=${LITELLM_BASE_URL:-https://litellm.vezilka.ai/v1}
+      - LITELLM_API_KEY=${LITELLM_API_KEY}
+      - QWEN_MODEL=${QWEN_MODEL}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
